@@ -215,6 +215,41 @@ assert_exit "$code" 0        "㉒ 搜裸当前目录 .:退出码 0"
 assert_contains "$out" 'rootdot hit' "㉒ 根条目不被隐藏过滤误杀"
 rm -rf "$T"
 
+# ============================================================================
+# v4 用例(上下文 / -o / -N / 颜色 / broken pipe)
+# 格式细节全部与 rg 对齐:命中行 file:line:text、上下文行 file-line-text、
+# 不相邻块之间 "--" 分隔;颜色本质是 ANSI 转义码,管道里必须没有
+# ============================================================================
+
+# ㉓ -C 1 上下文:与 rg 逐行对照(含上下文行格式与 "--" 分隔符)
+diff <("$BIN" -C 1 'quick' tests/fixtures | sort) \
+     <(rg --no-config -H -n -C 1 'quick' tests/fixtures | sort) >/dev/null \
+  && ok "㉓ -C 1 上下文与 rg 输出一致" || bad "㉓ -C 1 上下文与 rg 不一致"
+
+# ㉔ -o 只输出匹配片段
+diff <("$BIN" -o 'q\w+k' "$FIX" | sort) \
+     <(rg --no-config -H -n -o 'q\w+k' "$FIX" | sort) >/dev/null \
+  && ok "㉔ -o 提取与 rg 输出一致" || bad "㉔ -o 提取与 rg 不一致"
+
+# ㉕ -N 关闭行号(路径仍在)
+diff <("$BIN" -N 'quick' "$FIX" | sort) \
+     <(rg --no-config -H -N 'quick' "$FIX" | sort) >/dev/null \
+  && ok "㉕ -N 无行号与 rg 输出一致" || bad "㉕ -N 与 rg 不一致"
+
+# ㉖ 颜色:--color=always 有 ANSI 码;进管道(auto)必须无 ANSI
+"$BIN" --color=always 'quick' "$FIX" | grep -q $'\x1b\[' \
+  && ok "㉖a --color=always 输出含 ANSI" || bad "㉖a always 模式没有颜色"
+"$BIN" 'quick' "$FIX" | grep -q $'\x1b\[' \
+  && bad "㉖b 管道输出不应含 ANSI" || ok "㉖b 管道自动无色(auto 生效)"
+
+# ㉗ broken pipe:下游 head 提前关闭,旧版会 panic,修复后应安静退出 0
+T=$(mktemp -d)
+seq 1 3000 | while read -r n; do echo "needle line $n"; done > "$T/big.txt"
+"$BIN" 'needle' "$T/big.txt" | head -1 >/dev/null
+code=${PIPESTATUS[0]}
+[ "$code" -eq 0 ] && ok "㉗ broken pipe:安静退出(exit 0,不再 panic)" || bad "㉗ 退出码 $code(panic?)"
+rm -rf "$T"
+
 # ⑮ 非法正则 → 明确报错,退出码 2
 err=$("$BIN" '[' "$FIX" 2>&1 >/dev/null); code=$?
 assert_exit "$code" 2            "⑮ 非法正则:退出码 2"
