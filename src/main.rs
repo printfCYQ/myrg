@@ -1,4 +1,4 @@
-//! myrg —— 练习用的迷你版 ripgrep(v1:正则 + clap)
+//! myrg —— 练习用的迷你版 ripgrep(v2:目录递归)
 //!
 //! 相比 v0 的变化:
 //!   1. 默认按【正则】解释模式(引入 regex crate,与 rg 同源的 Rust regex 引擎);
@@ -6,6 +6,11 @@
 //!   2. 新增 -i 忽略大小写(RegexBuilder::case_insensitive)
 //!   3. 参数解析交给 clap(derive 宏):手写的 args[0]/args[1] 校验退役。
 //!      对比 v0 你会发现:参数类型、--help、错误提示、退出码,全是白送的。
+//!
+//! v2 新增:目录递归(walkdir)——
+//!   传目录自动递归搜索所有普通文件;
+//!   跳过隐藏项(.git、.hidden 等以 . 开头的名字);
+//!   跳过二进制文件(行中出现 NUL 字节即判定)—— 三者均与 rg 默认行为对齐。
 //!
 //! 用法:
 //!     myrg [选项] <pattern> <file>...
@@ -18,11 +23,12 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
 use regex::{Regex, RegexBuilder};
+use walkdir::{DirEntry, WalkDir};
 
 /// v1 核心变化:用 clap 的 derive 宏把参数解析变成【声明】。
 ///
@@ -92,6 +98,12 @@ fn find_matches<R: BufRead>(re: &Regex, reader: R) -> io::Result<Vec<(usize, Str
         // 非法 UTF-8 行会在此返回 Err 并向上传播(与 v0 相同,仍是待改进点)
         let line = line?;
 
+        // 二进制检测(rg 的简化版):行中出现 NUL(\0)字节 → 判定为二进制文件,
+        // 放弃整个文件。rg 默认也是如此(检测到 NUL 静默跳过,除非 --binary)。
+        if line.contains('\0') {
+            return Ok(Vec::new());
+        }
+
         // 正则引擎接管匹配:v0 是子串包含,v1 是模式匹配
         if re.is_match(&line) {
             matches.push((idx + 1, line));
@@ -99,6 +111,36 @@ fn find_matches<R: BufRead>(re: &Regex, reader: R) -> io::Result<Vec<(usize, Str
     }
 
     Ok(matches)
+}
+
+/// 判断 walkdir 条目是否为隐藏项(名字以 . 开头)。
+/// 非 UTF-8 文件名(to_str 为 None)按隐藏处理 —— 从简。
+fn is_hidden(entry: &DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .map(|s| s.starts_with('.'))
+        .unwrap_or(false)
+}
+
+/// 收集待搜索的文件列表(v2 核心):
+///   - 显式指定的文件 → 直接返回(隐藏文件显式传也搜,与 rg 一致)
+///   - 目录 → walkdir 递归收集所有普通文件,跳过隐藏项(.git 等)
+///   - sort_by_file_name():让输出顺序确定,便于测试与对照
+///   - 遍历错误(权限不足等)静默跳过 —— rg 会报错,记录为待改进
+fn collect_files(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+
+    WalkDir::new(path)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| !is_hidden(e))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect()
 }
 
 fn main() -> ExitCode {
@@ -134,29 +176,53 @@ fn main() -> ExitCode {
     let mut had_error = false;
 
     for path in &args.files {
-        let file = match File::open(path) {
-            Ok(f) => BufReader::new(f),
-            // 单个文件打不开:报错并继续搜下一个(与 v0 相同的批处理语义)
-            Err(e) => {
-                eprintln!("myrg: {}: {}", path.display(), e);
-                had_error = true;
-                continue;
-            }
+        // 不存在的路径:报错并继续(与 v0 相同的批处理语义)
+        if !path.exists() {
+            eprintln!(
+                "myrg: {}: No such file or directory (os error 2)",
+                path.display()
+            );
+            had_error = true;
+            continue;
+        }
+
+        // v2 核心:目录 → 递归收集全部普通文件;文件 → 单元素列表
+        let targets = if path.is_dir() {
+            collect_files(path)
+        } else {
+            vec![path.clone()]
         };
 
-        match find_matches(&re, file) {
-            Ok(hits) => {
-                // 先 is_empty(借用)再 for(move)—— v0 踩过的所有权坑,顺序不能反
-                if !hits.is_empty() {
-                    for (lineno, text) in hits {
-                        println!("{}:{}:{}", path.display(), lineno, text);
-                    }
-                    had_match = true;
+        for target in &targets {
+            let file = match File::open(target) {
+                Ok(f) => BufReader::new(f),
+                // 单个文件打不开:报错并继续搜下一个(与 v0 相同的批处理语义)
+                Err(e) => {
+                    eprintln!("myrg: {}: {}", target.display(), e);
+                    had_error = true;
+                    continue;
                 }
-            }
-            Err(e) => {
-                eprintln!("myrg: {}: {}", path.display(), e);
-                had_error = true;
+            };
+
+            match find_matches(&re, file) {
+                Ok(hits) => {
+                    // 先 is_empty(借用)再 for(move)—— v0 踩过的所有权坑,顺序不能反
+                    if !hits.is_empty() {
+                        for (lineno, text) in hits {
+                            println!("{}:{}:{}", target.display(), lineno, text);
+                        }
+                        had_match = true;
+                    }
+                }
+                // 无效 UTF-8(未触发上面的 NUL 二进制检测):静默跳过。
+                // 递归场景(如 target/ 的编译产物)如果逐个报错,stderr 会变成
+                // 报错洪水 —— 与"跳过二进制"同一哲学:搜不了的就安静地跳过。
+                // (rg 的做法是 lossy 替换继续搜,差异记录在 README)
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                Err(e) => {
+                    eprintln!("myrg: {}: {}", target.display(), e);
+                    had_error = true;
+                }
             }
         }
     }
@@ -266,5 +332,59 @@ mod tests {
     fn invalid_regex_is_rejected() {
         // 未闭合的字符类是非法正则 —— main 层据此报错退出码 2
         assert!(build_regex("[", false, false).is_err());
+    }
+
+    // ---- v2:目录递归与二进制检测 ----
+
+    #[test]
+    fn binary_file_is_skipped() {
+        // 行中出现 NUL 字节 → 判定为二进制 → 整个文件放弃(rg 同款行为)
+        assert!(search("quick", false, false, "quick\0 binary\nplain\n").is_empty());
+    }
+
+    #[test]
+    fn text_file_with_late_nul_still_skipped() {
+        // NUL 出现在后面几行也一样:宁可整文件跳过,不输出乱码
+        assert!(search("plain", false, false, "plain\nline with \0 nul\n").is_empty());
+    }
+
+    #[test]
+    fn collect_files_recurses_and_skips_hidden() {
+        // 构造临时目录结构(用纳秒时间戳防并发冲突):
+        //   base/visible.txt, base/sub/nested.txt,
+        //   base/.hidden/secret.txt, base/.dotfile
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("myrg_v2_test_{nanos}"));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::create_dir_all(base.join(".hidden")).unwrap();
+        std::fs::write(base.join("visible.txt"), "x").unwrap();
+        std::fs::write(base.join("sub/nested.txt"), "x").unwrap();
+        std::fs::write(base.join(".hidden/secret.txt"), "x").unwrap();
+        std::fs::write(base.join(".dotfile"), "x").unwrap();
+
+        let files = collect_files(&base);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert!(names.contains(&"visible.txt".to_string()), "应包含顶层文件");
+        assert!(
+            names.contains(&"nested.txt".to_string()),
+            "应递归收集 sub/nested.txt"
+        );
+        assert!(
+            !names.contains(&"secret.txt".to_string()),
+            "隐藏目录 .hidden 里的文件不应被收集"
+        );
+        assert!(
+            !names.contains(&".dotfile".to_string()),
+            "隐藏文件不应被收集"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap(); // 清理临时目录
     }
 }

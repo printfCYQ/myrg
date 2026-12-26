@@ -90,12 +90,14 @@ err=$("$BIN" quick 2>&1 >/dev/null); code=$?
 assert_exit "$code" 2            "⑥ 缺参数:退出码 2"
 assert_contains "$err" 'Usage'   "⑥ clap 风格用法提示在 stderr"
 
-# ⑦ v0 行为边界锁定:传目录 → 报错退出
-#    (这是 v0 的【已知局限】,钉在这里;v2 实现递归后,把这两行断言
-#     改成"退出码 0 + 输出含 src/main.rs",原用例就成了回归保护)
-err=$("$BIN" quick tests 2>&1 >/dev/null); code=$?
-assert_exit "$code" 2            "⑦ [v0边界] 传目录:退出码 2"
-assert_contains "$err" 'Is a directory' "⑦ [v0边界] 报 Is a directory"
+# ⑦ 目录递归(v2 核心功能,v0 时这里是"报错退出"的边界断言,
+#    实现递归后改写为正向断言 —— 旧用例的改写就是版本演进的刻度)
+out=$("$BIN" quick tests/fixtures 2>/dev/null); code=$?
+assert_exit "$code" 0            "⑦ 目录递归:退出码 0"
+assert_contains "$out" 'fixtures/sample\.txt:1:' "⑦ 命中 sample.txt:1"
+assert_contains "$out" 'fixtures/second\.txt:2:' "⑦ 命中 second.txt:2"
+assert_not_contains "$out" 'secret'              "⑰ 隐藏目录 .hidden 被跳过"
+assert_not_contains "$out" 'binary\.bin'         "⑱ 二进制文件被静默跳过"
 
 # ⑧ 与真 rg 对照:输出逐字节一致(系统装了 rg 才跑)
 #    ⚠️ 教材级发现:rg 的默认输出是【上下文自适应】的 ——
@@ -155,6 +157,26 @@ if command -v rg >/dev/null 2>&1; then
   [ "$my_out" = "$rg_out" ] && ok "⑭ 与 rg 正则输出逐字节一致" \
                             || bad "⑭ 与 rg 正则输出不一致"
 fi
+
+# ⑯ 目录递归与 rg 对照(两边都 sort:rg 并行遍历顺序不定,比较集合)
+if command -v rg >/dev/null 2>&1; then
+  rg_out=$(rg --no-config -H -n 'quick' tests/fixtures | sort)
+  my_out=$("$BIN" 'quick' tests/fixtures 2>/dev/null | sort)
+  [ "$my_out" = "$rg_out" ] && ok "⑯ 与 rg 目录递归输出一致" \
+                            || bad "⑯ 与 rg 目录递归输出不一致"
+fi
+
+# ⑲ 无效 UTF-8(无 NUL)的文件:静默跳过,不当错误(实战中发现 target/ 的
+#    编译产物会触发报错洪水,v2 补丁:与"跳过二进制"同一哲学,安静地跳过)
+T=$(mktemp -d)
+printf 'quick here\n' > "$T/ok.txt"
+printf '\xff\xfequick\xff\n' > "$T/invalid.txt"   # 无 NUL 的非法 UTF-8
+out=$("$BIN" quick "$T" 2>/dev/null); code=$?
+err=$("$BIN" quick "$T" 2>&1 >/dev/null)
+assert_exit "$code" 0        "⑲ 无效UTF-8文件:退出码 0(不当作错误)"
+assert_empty  "$err"         "⑲ 无效UTF-8文件:stderr 无报错噪音"
+assert_contains "$out" 'ok\.txt:1:' "⑲ 正常文件照常出结果"
+rm -rf "$T"
 
 # ⑮ 非法正则 → 明确报错,退出码 2
 err=$("$BIN" '[' "$FIX" 2>&1 >/dev/null); code=$?

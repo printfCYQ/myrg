@@ -1,0 +1,2 @@
+nested file with quick fox
+plain text line

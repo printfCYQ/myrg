@@ -2,40 +2,35 @@
 
 练习用迷你版 ripgrep。从零手写,逐步逼近真实 rg 的功能,每一版只引入必要的依赖。
 
-## 当前版本:v1 — 正则搜索 + clap 参数
+## 当前版本:v2 — 目录递归
 
 ```bash
-# 正则匹配(默认)
-cargo run -- 'qu.ck' tests/fixtures/sample.txt      # . 是元字符,命中 quick
-# 字面量(v0 语义保留)
-cargo run -- -F 'qu.ck' tests/fixtures/sample.txt   # . 就是点号,零匹配
-# 忽略大小写
-cargo run -- -i 'quick' tests/fixtures/sample.txt   # QUICK 也命中
+# 递归搜索目录(自动跳过隐藏项和二进制文件)
+cargo run -- 'qu.ck' tests/fixtures/
+myrg partial_cmp ~/CYQ/rust/rust-play       # 全局安装后,搜任意项目
 ```
 
-### v1 能力
-- 正则匹配(regex crate,与 rg 同源的 Rust regex 引擎)
-- `-F` 固定字符串(regex::escape 实现,一条代码路径两种语义)
-- `-i` 忽略大小写(RegexBuilder::case_insensitive)
-- clap 参数解析:--help/--version 自动生成,`try_parse` 接管错误路径,
-  退出码保持 rg 约定(0/1/2)
-- 非法正则明确报错退出 2(fail fast,编译一次处处复用)
-- 与真 rg 的正则输出逐字节一致(验收用例⑭)
+### v2 能力
+- 目录递归(walkdir,sort_by_file_name 保证输出顺序确定)
+- 跳过隐藏文件/目录(.git、.hidden 等以 . 开头的名字;显式指定的隐藏文件仍搜)
+- 二进制检测:行中出现 NUL 字节 → 静默放弃整个文件(rg 同款行为)
+- 无效 UTF-8(无 NUL):静默跳过 —— 实战发现 target/ 编译产物会引发报错洪水,
+  与"跳过二进制"同一哲学处理(rg 是 lossy 继续搜,此处有意做了不同选择)
+- 与真 rg 的目录递归输出一致(验收用例⑯,集合对照)
 
 ### 已知局限(后续版本的靶子)
-- 不支持目录递归,传目录报错(→ v2)
-- 单线程(→ v3)
-- **Broken pipe**:管道下游提前关闭时 panic(Rust 默认忽略 SIGPIPE)→ 修复
+- **不感知 .gitignore**:会搜 target/ 等构建目录,浪费且慢(→ v5 `ignore` crate)
+- 单线程,大目录慢(→ v3)
+- **Broken pipe**:管道下游提前关闭时 panic(Rust 默认忽略 SIGPIPE)→ v4 修复
 - 无行号开关、无上下文、无颜色、无 -o/-l/-c(→ v4)
-- 不感知 .gitignore(→ v5)
 
 ## 测试
 
 三层验证体系:
 
 ```bash
-cargo test                  # 单元测试(10 个):内部函数逻辑,纯内存
-./tests/acceptance.sh       # 验收测试(36 项):命令行外部行为 + 与真 rg 对照
+cargo test                  # 单元测试(13 个):内部函数逻辑,纯内存
+./tests/acceptance.sh       # 验收测试(43 项):命令行外部行为 + 与真 rg 对照
 cargo install --path .      # 安装为全局命令后,还可日常实战检验
 ```
 
@@ -46,7 +41,8 @@ cargo install --path .      # 安装为全局命令后,还可日常实战检验
 | 版本 | 功能 | 新引入 | 学习点 | 状态 |
 |---|---|---|---|---|
 | v0 ✅ | 字面量搜索、退出码 | 无 | BufRead、迭代器、错误处理、所有权 | 已提交 |
-| v1 ✅ | 正则、-F/-i、clap | regex、clap | 外部 crate、derive 宏、try_parse 错误接管 | 已完成 |
+| v1 ✅ | 正则、-F/-i、clap | regex、clap | 外部 crate、derive 宏、try_parse 错误接管 | 已推送(beb4ab7) |
+| v2 ✅ | 目录递归、隐藏/二进制跳过 | walkdir | Path、filter_entry、NUL 检测、InvalidData 处理 | 已完成 |
 | v2 | 目录递归 | walkdir | Path、filter_entry、遍历错误处理 | |
 | v3 | 并行搜索 | 无 | thread、Arc、channel | |
 | v4 | 行号/上下文/颜色 | owo-colors | 参数设计、ANSI | |
