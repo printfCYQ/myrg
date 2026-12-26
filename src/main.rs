@@ -1,4 +1,4 @@
-//! myrg —— 练习用的迷你版 ripgrep(v4:上下文 / -o / 行号开关 / 彩色 / broken pipe)
+//! myrg —— 练习用的迷你版 ripgrep(v5:gitignore 感知 / -l / -c / --json)
 //!
 //! 相比 v3 的变化:
 //!   1. `-A/-B/-C <N>`:上下文行 —— 格式与 rg 对齐:
@@ -12,6 +12,14 @@
 //!      会直接 panic;现在统一走 writeln! 检查错误,检测到 BrokenPipe
 //!      安静退出 0 —— `myrg ... | head -1` 不再炸
 //!
+//! v5 新增:
+//!   1. .gitignore 感知(ignore crate,与 rg 同一规则引擎):
+//!      默认只在 git 仓库里尊重 .gitignore,隐藏项跳过,父目录规则也生效。
+//!      搜 target/ 等构建目录的时代结束了
+//!   2. `-l` 只列命中文件名 / `-c` 每文件计数(-l 优先,与 rg 相同)
+//!   3. `--json`:JSON lines,每处命中一行 {"path","line","text"}
+//!      (简化版:rg 的 --json 是 begin/match/end 事件流,这里只做 match)
+//!
 //! 架构变化:输出从"边搜边打"改为"搜完全部 → 主线程统一渲染"。
 //! 并行 worker 只返回数据,所有打印集中在 process_results:
 //!   - stdout 错误(含 BrokenPipe)能被捕获而不是 panic
@@ -20,15 +28,16 @@
 //! 退出码约定不变:0 有匹配 / 1 无匹配 / 2 用法或 IO 错误
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
+use ignore::WalkBuilder;
 use clap::{Parser, ValueEnum};
 use regex::{Regex, RegexBuilder};
-use walkdir::{DirEntry, WalkDir};
 
 /// ANSI 转义序列 —— "颜色"的本质就是这些不可见控制码。
 /// 终端解析它们来上色;非终端(管道/文件)里它们就是乱码,
@@ -177,6 +186,18 @@ struct Args {
     /// 颜色模式:auto=stdout 是终端才上色
     #[arg(long = "color", value_enum, default_value_t = ColorWhen::Auto)]
     color: ColorWhen,
+
+    /// 只列出命中的文件名(等价 rg -l;与 -c 同时给时 -l 优先)
+    #[arg(short = 'l', long = "files-with-matches")]
+    list_files: bool,
+
+    /// 每文件命中计数,格式 file:count(等价 rg -c)
+    #[arg(short = 'c', long = "count")]
+    count: bool,
+
+    /// JSON lines 输出:每处命中一行 {"path","line","text"}
+    #[arg(long = "json", conflicts_with_all = ["only_matching"])]
+    json: bool,
 }
 
 // ============================================================================
@@ -248,33 +269,41 @@ fn search_one_file(re: &Regex, path: &Path) -> io::Result<FileMatches> {
     Ok(FileMatches { hit_lines, lines })
 }
 
-/// 判断 walkdir 条目是否为隐藏项(名字以 . 开头)。
-/// 非 UTF-8 文件名(to_str 为 None)按隐藏处理 —— 从简。
-fn is_hidden(entry: &DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_str()
-        .map(|s| s.starts_with('.'))
-        .unwrap_or(false)
+/// 判断文件名是否为隐藏项(以 . 开头)。
+/// 非 UTF-8 名字(to_str 为 None)按隐藏处理 —— 从简。
+fn is_hidden_name(name: &OsStr) -> bool {
+    name.to_str().map(|s| s.starts_with('.')).unwrap_or(false)
 }
 
-/// 收集待搜索的文件列表(v2):
-/// 显式指定的文件直接返回;目录递归收集,跳过隐藏项。
-/// filter_entry 的 depth == 0 豁免是 v3 的重要修复:walkdir 对根 "."
-/// 的 file_name() fallback 成 ".",不做豁免会把整棵树滤空。
+/// 收集待搜索的文件列表(v5:walkdir → ignore crate)。
+/// ignore crate 与 rg 使用同一套规则引擎:
+///   - .gitignore / .ignore / 全局 gitignore / .git/info/exclude
+///   - 默认只在 git 仓库里生效(与 rg 默认一致)
+///   - 隐藏项跳过(crate 默认,与我们的 filter_entry 双保险)
+/// 根条目 depth == 0 豁免保留:v3 的教训,根 "." 的名字不能拿去猜隐藏。
 fn collect_files(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
         return vec![path.to_path_buf()];
     }
 
-    WalkDir::new(path)
-        .sort_by_file_name()
+    WalkBuilder::new(path)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|d| d.depth() == 0 || !is_hidden_name(d.file_name()))
+        .build()
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_hidden(e))
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.into_path())
         .collect()
+}
+
+/// --json 的单条输出结构:字段固定为 path / line / text。
+/// serde 序列化负责转义(引号、反斜杠、中文都安全)。
+#[derive(serde::Serialize)]
+struct JsonMatch<'a> {
+    path: &'a str,
+    line: usize,
+    text: &'a str,
 }
 
 /// v3 并行:切块分发,每块一个 thread::scope 线程,
@@ -365,6 +394,73 @@ fn process_results<W: Write>(
     // 上下文模式下,文件之间也要 "--" 分隔(rg 同款):
     // 普通模式文件之间没有分隔符,只有上下文模式才有
     let mut seen_any_file = false;
+
+    // v5:三种"非逐行渲染"的输出形态,各自早返回(互不嵌套,逻辑最直白)
+    if args.json {
+        for (path, result) in results {
+            let path_str = path.display().to_string();
+            match result {
+                Ok(fm) => {
+                    if !fm.hit_lines.is_empty() {
+                        had_match = true;
+                    }
+                    for &ln in &fm.hit_lines {
+                        let text = fm.lines.get(ln - 1).map(String::as_str).unwrap_or("");
+                        let payload = serde_json::to_string(&JsonMatch {
+                            path: &path_str,
+                            line: ln,
+                            text,
+                        })
+                        .expect("JSON 序列化不会失败");
+                        emit(out, &payload)?;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("myrg: {}: {}", path.display(), e);
+                    had_error = true;
+                }
+            }
+        }
+        return Ok((had_match, had_error));
+    }
+
+    if args.list_files {
+        for (path, result) in results {
+            match result {
+                Ok(fm) => {
+                    if fm.hit_lines.is_empty() {
+                        continue;
+                    }
+                    had_match = true;
+                    emit(out, &path.display().to_string())?;
+                }
+                Err(e) => {
+                    eprintln!("myrg: {}: {}", path.display(), e);
+                    had_error = true;
+                }
+            }
+        }
+        return Ok((had_match, had_error));
+    }
+
+    if args.count {
+        for (path, result) in results {
+            match result {
+                Ok(fm) => {
+                    if fm.hit_lines.is_empty() {
+                        continue; // rg -c 只输出有命中的文件
+                    }
+                    had_match = true;
+                    emit(out, &format!("{}:{}", path.display(), fm.hit_lines.len()))?;
+                }
+                Err(e) => {
+                    eprintln!("myrg: {}: {}", path.display(), e);
+                    had_error = true;
+                }
+            }
+        }
+        return Ok((had_match, had_error));
+    }
 
     for (path, result) in results {
         let path_str = path.display().to_string();

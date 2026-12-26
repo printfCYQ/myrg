@@ -250,6 +250,54 @@ code=${PIPESTATUS[0]}
 [ "$code" -eq 0 ] && ok "㉗ broken pipe:安静退出(exit 0,不再 panic)" || bad "㉗ 退出码 $code(panic?)"
 rm -rf "$T"
 
+# ============================================================================
+# v5 用例(gitignore 感知 / -l / -c / --json)
+# ============================================================================
+
+# ㉘ gitignore 感知:target/ 里的命中必须被忽略(与 rg 同规则)
+#    注意:rg 与 ignore crate 默认都只在 git 仓库里尊重 .gitignore,
+#    所以测试目录必须 git init —— 这正是这一轮学到的行为细节
+T=$(mktemp -d)
+git init -q "$T" 2>/dev/null
+printf 'target/\n' > "$T/.gitignore"
+mkdir -p "$T/target" "$T/src"
+printf 'needle in target build output\n' > "$T/target/build.rs"
+printf 'needle in real source\n' > "$T/src/main.rs"
+out=$("$BIN" 'needle' "$T" 2>/dev/null)
+assert_contains "$out" 'src/main\.rs' "㉘ gitignore:真实源码命中"
+assert_not_contains "$out" 'target/build\.rs' "㉘ gitignore:target/ 被忽略"
+diff <(printf '%s' "$out" | sort) <(rg --no-config -H -n 'needle' "$T" | sort) >/dev/null \
+  && ok "㉘ 与 rg 的 gitignore 行为一致" || bad "㉘ 与 rg 的 gitignore 行为不一致"
+rm -rf "$T"
+
+# ㉙ -l 只列命中文件名
+diff <("$BIN" -l 'quick' tests/fixtures | sort) \
+     <(rg --no-config -l 'quick' tests/fixtures | sort) >/dev/null \
+  && ok "㉙ -l 与 rg 输出一致" || bad "㉙ -l 与 rg 不一致"
+
+# ㉚ -c 每文件计数
+diff <("$BIN" -c 'quick' tests/fixtures | sort) \
+     <(rg --no-config -c 'quick' tests/fixtures | sort) >/dev/null \
+  && ok "㉚ -c 计数与 rg 输出一致" || bad "㉚ -c 与 rg 不一致"
+
+# ㉛ --json:每行都是含 path/line/text 的合法 JSON
+if command -v python3 >/dev/null 2>&1; then
+  "$BIN" --json 'quick' "$FIX" | python3 -c '
+import json, sys
+n = 0
+for raw in sys.stdin:
+    obj = json.loads(raw)
+    assert set(obj) == {"path", "line", "text"}, obj
+    assert isinstance(obj["line"], int)
+    n += 1
+assert n > 0, "至少要有一行 JSON 输出"
+print("all-json-valid")' | grep -q 'all-json-valid' \
+    && ok "㉛ --json 每行合法且字段齐全" || bad "㉛ --json 输出不合法"
+else
+  "$BIN" --json 'quick' "$FIX" | grep -q '"line"' \
+    && ok "㉛ --json 含字段(无 python3,未做严格校验)" || bad "㉛ --json 无输出"
+fi
+
 # ⑮ 非法正则 → 明确报错,退出码 2
 err=$("$BIN" '[' "$FIX" 2>&1 >/dev/null); code=$?
 assert_exit "$code" 2            "⑮ 非法正则:退出码 2"
