@@ -1,4 +1,4 @@
-//! myrg —— 练习用的迷你版 ripgrep(v2:目录递归)
+//! myrg —— 练习用的迷你版 ripgrep(v3:多线程并行)
 //!
 //! 相比 v0 的变化:
 //!   1. 默认按【正则】解释模式(引入 regex crate,与 rg 同源的 Rust regex 引擎);
@@ -11,6 +11,11 @@
 //!   传目录自动递归搜索所有普通文件;
 //!   跳过隐藏项(.git、.hidden 等以 . 开头的名字);
 //!   跳过二进制文件(行中出现 NUL 字节即判定)—— 三者均与 rg 默认行为对齐。
+//!
+//! v3 新增:多线程并行搜索 ——
+//!   文件列表均分成若干块,每块一个线程并行"打开+匹配",
+//!   结果按块顺序合并:输出顺序与单线程版完全一致。
+//!   并行只改变"找得快不快",绝不改变"找什么、什么顺序"。
 //!
 //! 用法:
 //!     myrg [选项] <pattern> <file>...
@@ -25,6 +30,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
 
 use clap::Parser;
 use regex::{Regex, RegexBuilder};
@@ -128,6 +134,11 @@ fn is_hidden(entry: &DirEntry) -> bool {
 ///   - 目录 → walkdir 递归收集所有普通文件,跳过隐藏项(.git 等)
 ///   - sort_by_file_name():让输出顺序确定,便于测试与对照
 ///   - 遍历错误(权限不足等)静默跳过 —— rg 会报错,记录为待改进
+///
+/// filter_entry 的 depth == 0 豁免是 v3 的重要修复:
+/// walkdir 对根 "." 的 file_name() 会 fallback 成 "." 本身,
+/// 若不做豁免,`myrg foo .`(搜当前目录)会把整棵树误判为隐藏而滤空。
+/// 根路径是用户显式给的 —— 显式指定就不该被名字猜测拦下(与文件同理)。
 fn collect_files(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
         return vec![path.to_path_buf()];
@@ -136,11 +147,68 @@ fn collect_files(path: &Path) -> Vec<PathBuf> {
     WalkDir::new(path)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| !is_hidden(e))
+        .filter_entry(|e| e.depth() == 0 || !is_hidden(e))
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .collect()
+}
+
+/// 单文件搜索(v3 抽取):打开文件 → find_matches。
+/// 无效 UTF-8(未触发 NUL 检测)按"跳过该文件"处理 —— 返回 Ok(空列表)
+/// 而不是 Err。把 v2 的静默哲学收进一个函数,
+/// 单文件路径与并行路径共享同一行为,不会再分叉。
+fn search_one_file(re: &Regex, path: &Path) -> io::Result<Vec<(usize, String)>> {
+    let file = File::open(path)?;
+    match find_matches(re, BufReader::new(file)) {
+        Ok(hits) => Ok(hits),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// v3 核心:并行搜索。
+/// 策略 = 切块分发(chunked fan-out):
+///   - 把 targets 均分成 n_chunks 块(块数 = min(workers, 文件数)),
+///     每块一个线程,线程内逐个文件"打开+匹配",结果存进自己的 Vec
+///   - thread::scope 保证:scope 结束时所有线程必然 join —— 不需要
+///     'static,线程可以安全借用外部的 &Regex(Regex 实现了 Sync)
+///   - 各块结果按块顺序拼接 → 输出顺序 = targets 顺序,与单线程版一致
+/// 取舍:不做动态任务队列(如 crossbeam 的 job stealing),切块实现简单、
+/// 零额外依赖;块内顺序执行"逐行匹配"这一真正热点,负载均衡已够用。
+fn parallel_search(
+    targets: &[PathBuf],
+    re: &Regex,
+    workers: usize,
+) -> Vec<(PathBuf, io::Result<Vec<(usize, String)>>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let n_chunks = workers.min(targets.len());
+    let chunk_size = targets.len().div_ceil(n_chunks);
+
+    thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| {
+                            let result = search_one_file(re, p);
+                            (p.clone(), result)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("搜索线程 panic:程序有 bug,直接终止"))
+            .collect()
+    })
 }
 
 fn main() -> ExitCode {
@@ -175,6 +243,12 @@ fn main() -> ExitCode {
     let mut had_match = false;
     let mut had_error = false;
 
+    // v3:并行度按 CPU 核心数(上限 12,防止核多的小机器线程膨胀)
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(12);
+
     for path in &args.files {
         // 不存在的路径:报错并继续(与 v0 相同的批处理语义)
         if !path.exists() {
@@ -193,20 +267,13 @@ fn main() -> ExitCode {
             vec![path.clone()]
         };
 
-        for target in &targets {
-            let file = match File::open(target) {
-                Ok(f) => BufReader::new(f),
-                // 单个文件打不开:报错并继续搜下一个(与 v0 相同的批处理语义)
-                Err(e) => {
-                    eprintln!("myrg: {}: {}", target.display(), e);
-                    had_error = true;
-                    continue;
-                }
-            };
+        // v3:并行执行搜索。结果顺序 = targets 顺序(确定性),
+        // 无效 UTF-8 的静默跳过已在 search_one_file 里统一处理
+        let results = parallel_search(&targets, &re, workers);
 
-            match find_matches(&re, file) {
+        for (target, result) in results {
+            match result {
                 Ok(hits) => {
-                    // 先 is_empty(借用)再 for(move)—— v0 踩过的所有权坑,顺序不能反
                     if !hits.is_empty() {
                         for (lineno, text) in hits {
                             println!("{}:{}:{}", target.display(), lineno, text);
@@ -214,11 +281,6 @@ fn main() -> ExitCode {
                         had_match = true;
                     }
                 }
-                // 无效 UTF-8(未触发上面的 NUL 二进制检测):静默跳过。
-                // 递归场景(如 target/ 的编译产物)如果逐个报错,stderr 会变成
-                // 报错洪水 —— 与"跳过二进制"同一哲学:搜不了的就安静地跳过。
-                // (rg 的做法是 lossy 替换继续搜,差异记录在 README)
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
                 Err(e) => {
                     eprintln!("myrg: {}: {}", target.display(), e);
                     had_error = true;
@@ -386,5 +448,65 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&base).unwrap(); // 清理临时目录
+    }
+
+    // ---- v3:并行 ----
+
+    #[test]
+    fn parallel_search_order_and_completeness() {
+        // 8 个临时文件,偶数编号含命中(4 处),4 线程并行:
+        // 结果不漏不重,且顺序 = collect_files 顺序(确定性)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("myrg_v3_test_{nanos}"));
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..8 {
+            let text = if i % 2 == 0 {
+                format!("hit{i}\n")
+            } else {
+                format!("miss{i}\n")
+            };
+            std::fs::write(base.join(format!("f{i}.txt")), text).unwrap();
+        }
+
+        let targets = collect_files(&base);
+        let re = build_regex(r"hit\d", false, false).unwrap();
+        let results = parallel_search(&targets, &re, 4);
+
+        let hit_files: Vec<String> = results
+            .iter()
+            .filter(|(_, r)| r.as_ref().map(|h| !h.is_empty()).unwrap_or(false))
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            hit_files,
+            vec!["f0.txt", "f2.txt", "f4.txt", "f6.txt"],
+            "4 处命中,顺序确定"
+        );
+        assert_eq!(results.len(), 8, "每个文件都有结果(空命中也算)");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn single_file_search_skips_invalid_utf8() {
+        // v3 抽取 search_one_file 后的行为回归:
+        // 无效 UTF-8 → Ok(空列表)而不是 Err(静默跳过哲学的统一收口)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("myrg_v3_utf8_{nanos}"));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("bad.txt"), [0xFF, 0xFE, b'x']).unwrap();
+
+        let re = build_regex("x", false, false).unwrap();
+        let result = search_one_file(&re, &base.join("bad.txt"));
+        assert_eq!(result.unwrap(), Vec::<(usize, String)>::new());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

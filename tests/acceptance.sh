@@ -18,7 +18,7 @@ set -u   # 引用未定义变量立即报错;不用 set -e,因为失败要统计
 
 # ---- 定位与准备 ------------------------------------------------------------
 cd "$(dirname "$0")/.." || exit 1   # 切到项目根(本脚本在 tests/ 下)
-BIN="target/debug/myrg"             # 待测二进制
+BIN="$PWD/target/debug/myrg"        # 待测二进制(绝对路径:㉒ 要 cd 出去搜 ".")
 FIX="tests/fixtures/sample.txt"     # 主测试素材
 FIX2="tests/fixtures/second.txt"    # 多文件用例素材
 
@@ -176,6 +176,43 @@ err=$("$BIN" quick "$T" 2>&1 >/dev/null)
 assert_exit "$code" 0        "⑲ 无效UTF-8文件:退出码 0(不当作错误)"
 assert_empty  "$err"         "⑲ 无效UTF-8文件:stderr 无报错噪音"
 assert_contains "$out" 'ok\.txt:1:' "⑲ 正常文件照常出结果"
+rm -rf "$T"
+
+# ============================================================================
+# v3 用例(多线程并行):并行只改变"找得快不快",绝不改变"找什么、什么顺序"
+# 这两个用例是并行的行为契约 —— 实现前后都必须全绿
+# ============================================================================
+
+# ⑳ 输出确定性:同一目录连跑两次,输出必须逐字节相同
+a=$("$BIN" 'fn \w+\(' tests/fixtures 2>/dev/null)
+b=$("$BIN" 'fn \w+\(' tests/fixtures 2>/dev/null)
+[ "$a" = "$b" ] && ok "⑳ 两次运行输出完全一致(确定性)" || bad "⑳ 两次运行输出不同"
+
+# ㉑ 并行正确性:60 个文件的临时目录,一半含模式 —— 不漏、不重
+T=$(mktemp -d)
+for i in $(seq 1 60); do
+  if [ $((i % 2)) -eq 0 ]; then
+    printf 'needle42 in file %d\nplain line\n' "$i" > "$T/f$i.txt"
+  else
+    printf 'plain file %d\n' "$i" > "$T/f$i.txt"
+  fi
+done
+out=$("$BIN" 'needle42' "$T" 2>/dev/null); code=$?
+hits=$(printf '%s' "$out" | grep -c .)
+assert_exit "$code" 0  "㉑ 60 文件并行:退出码 0"
+[ "$hits" -eq 30 ] && ok "㉑ 30 处命中全部找到" || bad "㉑ 结果数 $hits ≠ 30"
+files_hit=$(printf '%s' "$out" | cut -d: -f1 | sort -u | grep -c .)
+[ "$files_hit" -eq 30 ] && ok "㉑ 命中 30 个文件,无重复无遗漏" || bad "㉑ 文件数 $files_hit ≠ 30"
+rm -rf "$T"
+
+# ㉒ 以裸 "." 为根搜索(= 用户最常用的"搜当前目录")。
+#    walkdir 对根 "." 的 file_name() fallback 成 "." 本身,
+#    曾被 is_hidden(".") 误杀 → 整棵搜索树被滤空(v3 实战暴露)
+T=$(mktemp -d)
+printf 'rootdot hit\n' > "$T/f.txt"
+out=$(cd "$T" && "$BIN" 'rootdot' . 2>/dev/null); code=$?
+assert_exit "$code" 0        "㉒ 搜裸当前目录 .:退出码 0"
+assert_contains "$out" 'rootdot hit' "㉒ 根条目不被隐藏过滤误杀"
 rm -rf "$T"
 
 # ⑮ 非法正则 → 明确报错,退出码 2
