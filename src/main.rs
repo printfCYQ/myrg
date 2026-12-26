@@ -1,52 +1,99 @@
-//! myrg —— 练习用的迷你版 ripgrep(v0)
+//! myrg —— 练习用的迷你版 ripgrep(v1:正则 + clap)
 //!
-//! v0 目标:在给定文件中搜索【字面量子字符串】(不解释正则),
-//! 按 `文件:行号:内容` 的格式打印结果 —— 和 grep / rg 的输出格式一致。
+//! 相比 v0 的变化:
+//!   1. 默认按【正则】解释模式(引入 regex crate,与 rg 同源的 Rust regex 引擎);
+//!      v0 的字面量语义改由 -F 开关保留(与 rg 行为对齐)
+//!   2. 新增 -i 忽略大小写(RegexBuilder::case_insensitive)
+//!   3. 参数解析交给 clap(derive 宏):手写的 args[0]/args[1] 校验退役。
+//!      对比 v0 你会发现:参数类型、--help、错误提示、退出码,全是白送的。
 //!
 //! 用法:
-//!     myrg <pattern> <file> [file...]
+//!     myrg [选项] <pattern> <file>...
+//!     myrg qu.ck sample.txt     # 正则:. 匹配任意字符 → 命中 quick
+//!     myrg -F qu.ck sample.txt  # 字面量:. 就是点号 → 零匹配(等价 v0)
+//!     myrg -i quick sample.txt  # 忽略大小写 → QUICK 也命中
 //!
-//! 退出码(遵循 grep / rg 的行业惯例,脚本可以用它做判断):
-//!     0 = 至少有一个匹配
-//!     1 = 没有任何匹配(注意:这不算错误!)
-//!     2 = 用法错误,或读文件失败
-//!
-//! 为什么 v0 不用 clap / regex / walkdir?
-//!   先手搓最原始的版本,亲身体会参数解析的繁琐和单线程的局限,
-//!   之后每一版引入一个 crate,你才能真正理解"这个库替我做了什么"。
+//! 退出码约定不变:0 有匹配 / 1 无匹配 / 2 用法或 IO 错误
+//! (clap 缺参数时也以 2 退出,恰好一致 —— 这就是选 clap 的隐性红利之一)
 
-use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// 核心搜索函数:在 `reader` 逐行提供的文本里查找 `pattern`。
+use clap::Parser;
+use regex::{Regex, RegexBuilder};
+
+/// v1 核心变化:用 clap 的 derive 宏把参数解析变成【声明】。
 ///
-/// 返回所有匹配的 (行号, 行内容) 列表,行号从 1 开始(人类习惯)。
+/// 结构体字段 = 命令行参数:
+///   - `pattern` / `files` 是位置参数(按顺序填)
+///   - `bool` 字段自动变成开关(存在即 true),短名由 #[arg(short)] 指定
+///   - doc 注释自动成为 --help 里的说明文字
+/// 对比 v0 手写的 `args.len() < 2` 校验:类型安全 + 帮助文档 + 错误提示,
+/// 全部编译期生成,这就是"库替你做了什么"的直观感受。
+#[derive(Parser)]
+#[command(name = "myrg", version, about = "练习用迷你 ripgrep:正则搜索文件内容(v1)")]
+struct Args {
+    /// 搜索模式(默认按正则解释;配合 -F 按字面量)
+    pattern: String,
+
+    /// 待搜索的文件,可多个(v2 将支持目录递归)
+    ///
+    /// 注意 required = true:Vec 类型默认【可以为空】,如果不加它,
+    /// `myrg quick` 会成为合法调用(0 个文件 → 静默无匹配退出 1),
+    /// 而 v0 和 rg 都要求至少一个目标 —— 约束要显式找回来。
+    #[arg(required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+
+    /// 按固定字符串搜索,不解释正则(等价 rg -F)
+    #[arg(short = 'F', long = "fixed-strings")]
+    fixed_strings: bool,
+
+    /// 忽略大小写(等价 rg -i)
+    #[arg(short = 'i', long = "ignore-case")]
+    ignore_case: bool,
+}
+
+/// 把命令行的 pattern + 两个开关编译成一个 Regex。
 ///
-/// 设计点:参数用泛型 `R: BufRead` 而不是直接用 `File`。
-///   - `BufRead` 是"带缓冲的逐行读取"能力 trait;
-///   - `File` 经 `BufReader` 包装后实现它;
-///   - 内存中的 `&[u8]` 也实现它。
-/// 好处:下面的单元测试可以直接 `text.as_bytes()` 喂字符串,
-/// 完全不碰磁盘 —— 这就是"面向 trait 编程"的红利。
-fn find_matches<R: BufRead>(pattern: &str, reader: R) -> io::Result<Vec<(usize, String)>> {
+/// 关键设计:
+///   1. -F 时先 regex::escape() 把元字符转义(用户的 "a.c" → 正则里的 "a\.c"),
+///      让引擎按字面量匹配 —— 而不是另写一套 contains 分支。
+///      一条代码路径、两种语义,分支越少 bug 越少。
+///   2. RegexBuilder 允许逐项配置(case_insensitive 等),
+///      v4 加 --smart-case 时就在这里扩展。
+///
+/// 为什么是"编译一次"?正则编译有成本,绝不能放进逐行循环里。
+/// main 里编译一次,以 &Regex 引用传给所有文件复用 —— 和 rg 的做法一致。
+fn build_regex(pattern: &str, fixed: bool, ignore_case: bool) -> Result<Regex, regex::Error> {
+    let source = if fixed {
+        regex::escape(pattern)
+    } else {
+        pattern.to_string()
+    };
+
+    let mut builder = RegexBuilder::new(&source);
+    builder.case_insensitive(ignore_case);
+    builder.build()
+}
+
+/// 核心搜索函数(v1 版):在 `reader` 逐行提供的文本里查找 `re` 的匹配。
+///
+/// 与 v0 的唯一差异:匹配判断从 `line.contains(pattern)` 换成 `re.is_match(&line)`。
+/// 函数签名从 `pattern: &str` 换成 `re: &Regex` ——
+/// 编译好的正则以引用传入,任意多个文件共享同一份编译产物。
+///
+/// 保留 v0 的设计:泛型 `R: BufRead` 让单元测试直接喂内存字符串,不碰磁盘。
+fn find_matches<R: BufRead>(re: &Regex, reader: R) -> io::Result<Vec<(usize, String)>> {
     let mut matches = Vec::new();
 
-    // `BufReader::lines()` 返回一个惰性迭代器,每项是 io::Result<String>:
-    //   1. 内部有缓冲区(默认 8KB),不是每行都触发一次系统调用,这是性能关键;
-    //   2. 自动剥掉行尾的 \n 和 \r\n,拿到的就是"干净"的一行;
-    //   3. `enumerate()` 顺带产出从 0 开始的下标,+1 转成行号。
     for (idx, line) in reader.lines().enumerate() {
-        // `line?`:遇到 IO 错误(最常见的是文件里混入了非法 UTF-8 字节)
-        // 立刻把错误向上传播。rg 对这种情况做"有损替换"继续搜,
-        // v0 从简:直接报错。这是留给 v1+ 的改进点之一。
+        // 非法 UTF-8 行会在此返回 Err 并向上传播(与 v0 相同,仍是待改进点)
         let line = line?;
 
-        // v0 是【字面量】匹配:只做子串包含。
-        // 这恰好对应 rg 的 `-F`(fixed strings)行为 ——
-        // 搜 "a.c" 时,"a.c" 和 "axc" 是两回事,点号就是字面的点号。
-        if line.contains(pattern) {
+        // 正则引擎接管匹配:v0 是子串包含,v1 是模式匹配
+        if re.is_match(&line) {
             matches.push((idx + 1, line));
         }
     }
@@ -55,136 +102,169 @@ fn find_matches<R: BufRead>(pattern: &str, reader: R) -> io::Result<Vec<(usize, 
 }
 
 fn main() -> ExitCode {
-    // 收集命令行参数。
-    // `env::args()` 的第 0 项是程序自身路径,`skip(1)` 跳过它。
-    // collect 成 Vec 是因为后面要按下标取值;真实工程里 v1 会换成 clap。
-    let args: Vec<String> = env::args().skip(1).collect();
+    // clap 接管参数解析。这里用 try_parse() 而不是 parse():
+    //   - parse():缺参数时 clap 自己打印错误并以【它的默认退出码 1】结束 ——
+    //     但和 grep/rg 的约定冲突(1 = 无匹配,2 = 用法错误)
+    //   - try_parse():拿到 Result 自己决定 —— 退出码统一收编为 2,
+    //     与 v0 手写版行为完全一致;--help/--version 仍然正常走 0
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            // e.render() 渲染成完整文本(错误详情 + Usage 提示)
+            if e.use_stderr() {
+                eprintln!("{}", e.render()); // 用法/参数错误 → stderr,退出码 2
+                return ExitCode::from(2);
+            }
+            println!("{}", e.render()); // --help / --version → stdout,退出码 0
+            return ExitCode::SUCCESS;
+        }
+    };
 
-    // ---- 手写参数校验 ----
-    if args.len() < 2 {
-        // 用法提示打到 stderr(不算搜索结果,方便管道重定向)
-        eprintln!("用法: myrg <pattern> <file> [file...]");
-        return ExitCode::from(2);
-    }
+    // 模式编译一次:非法正则(如 "[")在这里就报错退出,
+    // 而不是搜到一半才失败 —— fail fast 原则。
+    let re = match build_regex(&args.pattern, args.fixed_strings, args.ignore_case) {
+        Ok(re) => re,
+        Err(e) => {
+            eprintln!("myrg: 非法的正则表达式 '{}': {}", args.pattern, e);
+            return ExitCode::from(2);
+        }
+    };
 
-    let pattern = &args[0]; // 第一个参数:搜索模式
-    let files = &args[1..]; // 剩下的全部:待搜索文件列表
+    let mut had_match = false;
+    let mut had_error = false;
 
-    // 两个状态标志,最终决定退出码
-    let mut had_match = false; // 本次运行是否出现过匹配
-    let mut had_error = false; // 本次运行是否有文件读取出错
-
-    for path in files {
-        // `File::open` 拿到的是不带缓冲的文件句柄。
-        // 直接在裸 File 上逐行读 = 每行一次系统调用,慢。
-        // 所以永远包一层 BufReader 再 lines() —— 这是 Rust 文件 IO 的标准姿势。
+    for path in &args.files {
         let file = match File::open(path) {
             Ok(f) => BufReader::new(f),
-            // 文件打不开(不存在/无权限):打印错误到 stderr,
-            // 但【继续】搜剩下的文件 —— 这就是 rg 的行为,批处理友好。
+            // 单个文件打不开:报错并继续搜下一个(与 v0 相同的批处理语义)
             Err(e) => {
-                eprintln!("myrg: {path}: {e}");
+                eprintln!("myrg: {}: {}", path.display(), e);
                 had_error = true;
                 continue;
             }
         };
 
-        // 搜索单个文件。"无匹配"是正常情况,不算错误,静默跳过即可。
-        match find_matches(pattern, file) {
+        match find_matches(&re, file) {
             Ok(hits) => {
-                // 注意顺序:先 is_empty()(借用),再 for(把 hits move 走消费掉)。
-                // 反过来写编译器会报 E0382 —— value borrowed here after move。
+                // 先 is_empty(借用)再 for(move)—— v0 踩过的所有权坑,顺序不能反
                 if !hits.is_empty() {
                     for (lineno, text) in hits {
-                        println!("{path}:{lineno}:{text}");
+                        println!("{}:{}:{}", path.display(), lineno, text);
                     }
                     had_match = true;
                 }
             }
-            // 读取中途出错(如非法 UTF-8):报错、标记、继续下一个文件
             Err(e) => {
-                eprintln!("myrg: {path}: {e}");
+                eprintln!("myrg: {}: {}", path.display(), e);
                 had_error = true;
             }
         }
     }
 
-    // ---- 综合退出码 ----
-    // 优先级:出错 > 无匹配 > 成功。
-    // `ExitCode` 让 main 直接返回状态码,脚本里 `myrg foo x.txt || echo 没找到` 可用。
     if had_error {
         ExitCode::from(2)
     } else if had_match {
-        ExitCode::SUCCESS // = 0
+        ExitCode::SUCCESS
     } else {
-        ExitCode::FAILURE // = 1
+        ExitCode::FAILURE
     }
 }
 
 // ============================================================================
-// 单元测试:`cargo test` 运行
-// 核心逻辑 find_matches 是纯函数(输入 reader、输出结果),
-// 所以全部测试都在内存里完成,毫秒级,不碰真实文件。
+// 单元测试(v1 版):find_matches 的签名变成 &Regex,
+// 测试 helper 也跟着升级 —— 一个 helper 覆盖 正则/字面量/大小写 三个维度。
 // ============================================================================
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 测试辅助:把字符串直接转成 reader 跑搜索,免去写临时文件
-    fn search(pattern: &str, text: &str) -> Vec<(usize, String)> {
-        find_matches(pattern, text.as_bytes()).unwrap()
+    /// 测试辅助:编译模式后在内存文本上搜索(不碰磁盘)
+    fn search(pattern: &str, fixed: bool, ignore_case: bool, text: &str) -> Vec<(usize, String)> {
+        let re = build_regex(pattern, fixed, ignore_case).unwrap();
+        find_matches(&re, text.as_bytes()).unwrap()
+    }
+
+    // ---- 正则语义 ----
+
+    #[test]
+    fn regex_meta_works_now() {
+        // v1 里程碑:. 是元字符。qu.ck = q,u,任意字符,c,k
+        // quack ✓ quick ✓;"qqck" 只有 4 个字符,不匹配
+        let hits = search("qu.ck", false, false, "quack\nquick\nqqck\n");
+        assert_eq!(
+            hits,
+            vec![
+                (1, "quack".to_string()),
+                (2, "quick".to_string()),
+            ]
+        );
     }
 
     #[test]
-    fn finds_basic_match() {
-        // 三行文本,只有第 2 行含 "unwrap"
-        let hits = search("unwrap", "fn main() {}\nlet x = v.unwrap();\nprintln!(\"ok\");\n");
-        assert_eq!(hits, vec![(2, "let x = v.unwrap();".to_string())]);
+    fn regex_classes_and_quantifiers() {
+        // \d{4} 匹配四位数字
+        let hits = search(r"\d{4}", false, false, "year 2024\nno digits\nv123\n");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
     }
 
     #[test]
-    fn finds_multiple_matches_in_one_file() {
-        // 'o' 出现在第 1、3 行(第 2 行 bar 没有)
-        let hits = search("o", "foo\nbar\nboo\n");
+    fn regex_anchor_matches_line_start() {
+        // ^ 锚定行首:只匹配以 fn 开头的行
+        let hits = search(r"^fn ", false, false, "fn main() {}\n  fn indented()\nfnx()\n");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "fn main() {}");
+    }
+
+    // ---- -F 字面量语义 ----
+
+    #[test]
+    fn fixed_strings_escapes_meta() {
+        // -F 时 . 就是字面点号:qu.ck 只匹配真的写了 "qu.ck" 的行
+        let hits = search("qu.ck", true, false, "quack\nquick\nqu.ck\n");
+        assert_eq!(hits, vec![(3, "qu.ck".to_string())]);
+    }
+
+    // ---- -i 大小写 ----
+
+    #[test]
+    fn case_insensitive_matches_both() {
+        let hits = search("quick", false, true, "QUICK\nquick\nQuick\n");
+        assert_eq!(hits.len(), 3);
+    }
+
+    #[test]
+    fn case_sensitive_by_default() {
+        // 不加 -i:QUICK 不命中
+        assert!(search("quick", false, false, "QUICK\n").is_empty());
+    }
+
+    // ---- 组合与边界 ----
+
+    #[test]
+    fn fixed_plus_insensitive() {
+        // -F -i:字面量 + 忽略大小写,两条路径可叠加
+        let hits = search("qu.ck", true, true, "QU.ck\nqu.ck\nQUICK\n");
+        assert_eq!(hits.len(), 2); // 前两行;QUICK 不含字面 "qu.ck"
+    }
+
+    #[test]
+    fn empty_pattern_matches_every_line() {
+        // 空正则匹配一切行(rg "" 的行为也是如此)
+        let hits = search("", false, false, "ab\ncd\n");
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, 1); // 行号正确
-        assert_eq!(hits[1].0, 3);
-        assert_eq!(hits[1].1, "boo"); // 行内容正确
-    }
-
-    #[test]
-    fn no_match_returns_empty() {
-        assert!(search("zzz", "hello\nworld\n").is_empty());
-    }
-
-    #[test]
-    fn literal_search_does_not_interpret_regex() {
-        // 关键测试:"." 必须当字面量点号。
-        // "abc"/"axc" 都【不】包含子串 "a.c",只有第 2 行真的写了 "a.c"。
-        // 如果哪天 v1 引入正则,这个测试就该换语义了 —— 先把它钉死在这。
-        let hits = search("a.c", "abc\na.c\naxc\n");
-        assert_eq!(hits, vec![(2, "a.c".to_string())]);
     }
 
     #[test]
     fn handles_crlf_line_endings() {
-        // Windows 换行 \r\n:lines() 应把 \r 剥掉,
-        // 否则匹配到的行内容末尾会带看不见的 \r,输出格式就脏了
-        let hits = search("foo", "foo\r\nbar\r\n");
+        // 保留 v0 的回归保护:\r\n 剥离
+        let hits = search("foo", false, false, "foo\r\nbar\r\n");
         assert_eq!(hits, vec![(1, "foo".to_string())]);
     }
 
     #[test]
-    fn empty_input_has_no_matches() {
-        assert!(search("x", "").is_empty());
-    }
-
-    #[test]
-    fn match_at_first_and_last_line() {
-        // 边界:首行和末行都要能匹配到
-        let hits = search("e", "edge\ncorn\nlife");
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, 1);
-        assert_eq!(hits[1].0, 3);
+    fn invalid_regex_is_rejected() {
+        // 未闭合的字符类是非法正则 —— main 层据此报错退出码 2
+        assert!(build_regex("[", false, false).is_err());
     }
 }

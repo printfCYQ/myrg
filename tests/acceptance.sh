@@ -85,10 +85,10 @@ assert_contains "$out" 'second\.txt:2:' "⑤ second.txt 也被搜到"
 first_line=$(printf '%s' "$out" | head -n 1)
 assert_contains "$first_line" 'sample\.txt:1:' "⑤ 按参数顺序:sample 先输出"
 
-# ⑥ 参数不足:用法提示打到 stderr,退出码 2
+# ⑥ 参数不足:clap 接管后,错误与用法提示由它输出(英文 Usage),退出码仍 2
 err=$("$BIN" quick 2>&1 >/dev/null); code=$?
 assert_exit "$code" 2            "⑥ 缺参数:退出码 2"
-assert_contains "$err" '用法'     "⑥ 用法提示在 stderr"
+assert_contains "$err" 'Usage'   "⑥ clap 风格用法提示在 stderr"
 
 # ⑦ v0 行为边界锁定:传目录 → 报错退出
 #    (这是 v0 的【已知局限】,钉在这里;v2 实现递归后,把这两行断言
@@ -113,6 +113,53 @@ if command -v rg >/dev/null 2>&1; then
 else
   printf '  ⏭  跳过用例⑧(系统未安装 rg)\n'
 fi
+
+# ============================================================================
+# 以下为 v1 新增用例(正则 + -i/-F 开关 + clap 参数)
+# ============================================================================
+
+# ⑨ 正则语义上线:. 是元字符(v0 下 qu.ck 零匹配,v1 命中 quick)
+out=$("$BIN" 'qu.ck' "$FIX" 2>/dev/null); code=$?
+lines=$(printf '%s' "$out" | grep -c .)
+assert_exit "$code" 0            "⑨ 正则 qu.ck:退出码 0"
+[ "$lines" -eq 2 ] && ok "⑨ 点号当通配符:恰好 2 行" || bad "⑨ 结果数 $lines ≠ 2"
+assert_contains "$out" ':1:'     "⑨ 命中第 1 行"
+assert_contains "$out" ':3:'     "⑨ 命中第 3 行"
+
+# ⑩ 字符类 + 量词:\d{4} 匹配年份
+out=$("$BIN" '\d{4}' "$FIX" 2>/dev/null); code=$?
+lines=$(printf '%s' "$out" | grep -c .)
+assert_exit "$code" 0            "⑩ \\d{4}:退出码 0"
+assert_contains "$out" ':6:'     "⑩ 命中数字行"
+[ "$lines" -eq 1 ] && ok "⑩ 恰好 1 行" || bad "⑩ 结果数 $lines ≠ 1"
+
+# ⑪ -i 忽略大小写
+out=$("$BIN" -i 'quick' "$FIX" 2>/dev/null); code=$?
+lines=$(printf '%s' "$out" | grep -c .)
+assert_exit "$code" 0            "⑪ -i:退出码 0"
+[ "$lines" -eq 3 ] && ok "⑪ QUICK 也命中(共 3 行)" || bad "⑪ 结果数 $lines ≠ 3"
+
+# ⑫ -F 保留 v0 字面量语义:qu.ck 按字面 5 个字符找 → 不存在
+out=$("$BIN" -F 'qu.ck' "$FIX" 2>/dev/null); code=$?
+assert_exit "$code" 1            "⑫ -F qu.ck:字面量不存在,退出码 1"
+
+# ⑬ -i 与 -F 可组合
+out=$("$BIN" -i -F 'quick' "$FIX" 2>/dev/null); code=$?
+lines=$(printf '%s' "$out" | grep -c .)
+[ "$lines" -eq 3 ] && ok "⑬ -i -F 组合:3 行" || bad "⑬ 结果数 $lines ≠ 3"
+
+# ⑭ 与 rg 的正则搜索对照(rg 默认就是 Rust regex 语法,同源引擎)
+if command -v rg >/dev/null 2>&1; then
+  rg_out=$(rg --no-config -H -n 'qu.ck' "$FIX")
+  my_out=$("$BIN" 'qu.ck' "$FIX" 2>/dev/null)
+  [ "$my_out" = "$rg_out" ] && ok "⑭ 与 rg 正则输出逐字节一致" \
+                            || bad "⑭ 与 rg 正则输出不一致"
+fi
+
+# ⑮ 非法正则 → 明确报错,退出码 2
+err=$("$BIN" '[' "$FIX" 2>&1 >/dev/null); code=$?
+assert_exit "$code" 2            "⑮ 非法正则:退出码 2"
+assert_contains "$err" "非法"     "⑮ 报出非法正则错误"
 
 # ---- 总结 ------------------------------------------------------------------
 echo
