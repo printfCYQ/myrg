@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# ============================================================================
+# myrg 验收测试脚本(v0)
+#
+# 与单元测试(cargo test)的分工:
+#   - cargo test    → 验证内部函数逻辑(find_matches),纯内存、毫秒级
+#   - acceptance.sh → 验证【命令行工具的外部行为】:退出码、stdout/stderr、
+#                     输出格式、参数解析 —— 也就是"用户敲命令时看到的对不对"
+#
+# 用法(任意目录可跑,脚本自动定位项目根):
+#   ./tests/acceptance.sh
+#
+# 版本推进时如何使用本脚本:
+#   - v0 用例钉住当前行为边界(如"传目录报错"),v2 实现递归后改写成正向断言
+#   - 每个新版本往末尾追加用例;跑一遍全绿,才说明旧功能没被改坏(回归测试)
+# ============================================================================
+set -u   # 引用未定义变量立即报错;不用 set -e,因为失败要统计而不是中断
+
+# ---- 定位与准备 ------------------------------------------------------------
+cd "$(dirname "$0")/.." || exit 1   # 切到项目根(本脚本在 tests/ 下)
+BIN="target/debug/myrg"             # 待测二进制
+FIX="tests/fixtures/sample.txt"     # 主测试素材
+FIX2="tests/fixtures/second.txt"    # 多文件用例素材
+
+# ---- 报告与断言助手 --------------------------------------------------------
+pass=0; fail=0
+ok()  { printf '  \033[32m✅ PASS\033[0m  %s\n' "$1"; pass=$((pass+1)); }
+bad() { printf '  \033[31m❌ FAIL\033[0m  %s\n' "$1"; fail=$((fail+1)); }
+
+assert_exit()      { # $1=实际退出码 $2=期望退出码 $3=描述
+  [ "$1" -eq "$2" ] && ok "$3" || bad "$3(退出码 $1,期望 $2)"
+}
+assert_contains()     { # $1=被检文本 $2=egrep 正则 $3=描述
+  printf '%s' "$1" | grep -qE "$2" && ok "$3" || bad "$3(未找到:[$2])"
+}
+assert_not_contains() {
+  printf '%s' "$1" | grep -qE "$2" && bad "$3(不应出现:[$2])" || ok "$3"
+}
+assert_empty()     { # $1=被检文本 $2=描述
+  [ -z "$1" ] && ok "$2" || bad "$2(期望为空,实际:[$1])"
+}
+
+# ---- 编译 + 单元测试 -------------------------------------------------------
+echo "── 编译 ──"
+cargo build -q || { echo "编译失败,终止"; exit 1; }
+
+echo "── 单元测试 ──"
+if cargo test -q >/dev/null 2>&1; then ok "cargo test 全部通过"
+else bad "cargo test 有失败(先修再继续)"; fi
+
+echo "── v0 验收用例 ──"
+
+# ① 基础匹配 + 大小写敏感
+out=$("$BIN" quick "$FIX" 2>/dev/null); code=$?
+assert_exit "$code" 0            "① 基础匹配:退出码 0"
+assert_contains "$out" 'sample\.txt:1:' "① 命中第 1 行"
+assert_contains "$out" 'sample\.txt:3:' "① 命中第 3 行"
+assert_not_contains "$out" 'QUICK'      "① 大小写敏感:QUICK 行被跳过"
+
+# ② 字面量匹配:点号不当通配符(对应 rg -F 语义)
+out=$("$BIN" a.c "$FIX" 2>/dev/null); code=$?
+lines=$(printf '%s' "$out" | grep -c .)
+assert_exit "$code" 0            "② 字面量搜索:退出码 0"
+assert_contains "$out" ':4:'     "② 命中第 4 行"
+[ "$lines" -eq 1 ] && ok "② 恰好 1 条结果(abc/axc 类行未误匹配)" \
+                    || bad "② 结果数 $lines ≠ 1"
+
+# ③ 无匹配 → 退出码 1(不是错误!),stdout 为空
+out=$("$BIN" zzz "$FIX" 2>/dev/null); code=$?
+assert_exit "$code" 1            "③ 无匹配:退出码 1"
+assert_empty "$out"              "③ 无匹配:stdout 为空"
+
+# ④ 文件不存在:stderr 报错、stdout 仍出后续文件结果、退出码 2
+out=$("$BIN" quick no_such.txt "$FIX" 2>/dev/null)
+err=$("$BIN" quick no_such.txt "$FIX" 2>&1 >/dev/null); code=$?
+assert_exit "$code" 2            "④ 文件不存在:退出码 2"
+assert_contains "$err" 'no_such\.txt'   "④ stderr 报出问题文件名"
+assert_contains "$err" 'No such file'   "④ stderr 报 No such file"
+assert_contains "$out" 'sample\.txt:1:' "④ 不中断:第二个文件照常出结果"
+
+# ⑤ 多文件搜索:两个文件都覆盖,且按参数顺序输出
+out=$("$BIN" quick "$FIX" "$FIX2" 2>/dev/null); code=$?
+assert_exit "$code" 0            "⑤ 多文件:退出码 0"
+assert_contains "$out" 'second\.txt:2:' "⑤ second.txt 也被搜到"
+first_line=$(printf '%s' "$out" | head -n 1)
+assert_contains "$first_line" 'sample\.txt:1:' "⑤ 按参数顺序:sample 先输出"
+
+# ⑥ 参数不足:用法提示打到 stderr,退出码 2
+err=$("$BIN" quick 2>&1 >/dev/null); code=$?
+assert_exit "$code" 2            "⑥ 缺参数:退出码 2"
+assert_contains "$err" '用法'     "⑥ 用法提示在 stderr"
+
+# ⑦ v0 行为边界锁定:传目录 → 报错退出
+#    (这是 v0 的【已知局限】,钉在这里;v2 实现递归后,把这两行断言
+#     改成"退出码 0 + 输出含 src/main.rs",原用例就成了回归保护)
+err=$("$BIN" quick tests 2>&1 >/dev/null); code=$?
+assert_exit "$code" 2            "⑦ [v0边界] 传目录:退出码 2"
+assert_contains "$err" 'Is a directory' "⑦ [v0边界] 报 Is a directory"
+
+# ⑧ 与真 rg 对照:输出逐字节一致(系统装了 rg 才跑)
+#    ⚠️ 教材级发现:rg 的默认输出是【上下文自适应】的 ——
+#      搜单个文件时不加 "文件名:" 前缀(继承 grep 传统);
+#      stdout 进管道时连行号都省略(方便下游 wc/awk 消费);
+#      终端里才显示行号。这正是它"管道原语"设计的一部分。
+#    myrg v0 的选择是【固定输出】file:line:text(管道友好 + 格式恒定)。
+#    所以对照时要给 rg 加 -H(强制文件名)-n(强制行号)才能逐字节对齐。
+#    --no-config 用于防止 RIPGREP_CONFIG_PATH 等配置干扰结果。
+if command -v rg >/dev/null 2>&1; then
+  rg_out=$(rg --no-config -H -n -F quick "$FIX")
+  my_out=$("$BIN" quick "$FIX" 2>/dev/null)
+  [ "$my_out" = "$rg_out" ] && ok "⑧ 与 rg -H -n -F 输出逐字节一致" \
+                            || bad "⑧ 与 rg 输出不一致(可跑 diff <(rg -H -n ...) <(myrg ...) 排查)"
+else
+  printf '  ⏭  跳过用例⑧(系统未安装 rg)\n'
+fi
+
+# ---- 总结 ------------------------------------------------------------------
+echo
+if [ "$fail" -eq 0 ]; then
+  printf '\033[32m══ 全部通过:%d 项 ══\033[0m\n' "$pass"
+  exit 0
+else
+  printf '\033[31m══ %d 项通过,%d 项失败 ══\033[0m\n' "$pass" "$fail"
+  exit 1
+fi
