@@ -20,6 +20,26 @@ myrg --json 'error' . | jq              # JSON lines,机器可读
 - Broken pipe 安全(`myrg | head` 不 panic);退出码 0/1/2 与 rg 约定一致
 - 实战:rust-play 全目录与真 rg 输出 diff 为 0,耗时 0.25s vs rg 0.30s
 
+## 源码结构(v6 重构:lib + 模块化)
+
+```
+src/
+├── main.rs      97 行  bin 薄壳:编排、退出码、BrokenPipe 特赦
+├── lib.rs       31 行  模块声明 + 对外 API(pub use)
+├── args.rs     224 行  Args / ColorWhen / Style / ANSI 常量
+├── search.rs   185 行  build_regex / read_lines / search_lines / FileMatches
+├── walk.rs      78 行  collect_files(ignore crate,gitignore 感知)
+├── parallel.rs  94 行  parallel_search(thread::scope 切块分发)
+└── render.rs   240 行  process_results / context_ranges / -l -c --json 分支
+tests/
+├── acceptance.sh       61 项端到端验收
+└── lib_integration.rs  集成测试(拆分红利:可直接 use myrg::xxx)
+```
+
+拆分动机:① bin-only crate 无法被集成测试 import,拆出 lib.rs 解锁;
+② 844 行单文件已出现 6 个清晰职责域,顺着结构切;
+③ 模块可见性(哪些 pub)是 Rust 必修课。行为零漂移:61 项验收全绿。
+
 ## 测试
 
 ```bash
